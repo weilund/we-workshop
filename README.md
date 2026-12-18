@@ -49,11 +49,10 @@ App 里有两个不同的网络通道，它们**不共用代理设置**：
 
 如果诊断显示 VPN 已连接但依然超时，多半是节点被 Steam 风控，换节点再试。
 
-> 2026-12 更新：Steam 的 `ISteamDirectory/GetCMListForConnect` 目前可能只返回
-> WebSocket 节点（`type=websockets`）。本项目为了在 Steam Guard 输入期间保持
-> 长连接而强制使用 TCP，因此 v0.6.1 起会在新版接口没有 TCP 节点时，自动回退
-> 查询仍提供 TCP 节点的旧版 `ISteamDirectory/GetCMList`，并重新使用可用节点，
-> 不再一直沿用失效的本地 CM 缓存。
+> 2026-12 更新：Steam 的 `ISteamDirectory/GetCMListForConnect` 目前只返回
+> WebSocket 节点（`type=websockets`）；旧版 `GetCMList` 返回的 TCP 节点虽然能
+> 建立连接，但登录会返回 `ServiceUnavailable`。v0.6.2 起改用 WebSocket CM，
+> 并使用带主动 Ping 的连接实现，避免等待 Steam Guard 验证码时被空闲断开。
 
 ## 构建
 

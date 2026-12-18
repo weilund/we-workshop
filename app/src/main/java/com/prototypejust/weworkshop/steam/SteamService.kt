@@ -21,6 +21,8 @@ import `in`.dragonbra.javasteam.steam.steamclient.callbackmgr.CallbackManager
 import `in`.dragonbra.javasteam.steam.steamclient.callbacks.ConnectedCallback
 import `in`.dragonbra.javasteam.steam.steamclient.callbacks.DisconnectedCallback
 import `in`.dragonbra.javasteam.steam.steamclient.configuration.SteamConfiguration
+import `in`.dragonbra.javasteam.networking.steam3.Connection
+import `in`.dragonbra.javasteam.networking.steam3.IConnectionFactory
 import `in`.dragonbra.javasteam.networking.steam3.ProtocolTypes
 import `in`.dragonbra.javasteam.steam.discovery.FileServerListProvider
 import `in`.dragonbra.javasteam.steam.discovery.ServerRecord
@@ -67,17 +69,16 @@ object SteamService {
     /** 连接候选节点的最大尝试次数（每次由 SmartCMServerList 选一个不同节点）。 */
     private const val CONNECT_ATTEMPTS = 3
 
-    /** 目录服务不可用时的保底 CM 节点（TCP 27017）。前两个域名长期可用，
-     *  后面是 Steam 旧版 GetCMList 接口返回过的 TCP 节点，作为 DNS/接口异常时的兜底。
-     *  注意：新版 GetCMListForConnect 现在只返回 WebSocket 节点，不能再把其中
-     *  的 TCP 过滤结果当作"目录可用"的唯一判据。 */
-    private val FALLBACK_TCP_SERVERS = listOf(
-        "ext1-sea1.steamserver.net:27017",
-        "ext1-ord1.steamserver.net:27017",
-        "162.254.195.66:27017",
-        "162.254.193.102:27017",
-        "155.133.248.38:27017",
-        "146.66.152.39:27017"
+    /** 目录服务不可用时的保底 WebSocket CM 节点。
+     *  Steam 旧版 GetCMList 返回的 TCP 27017 节点现在仍可建立连接，
+     *  但登录请求会返回 ServiceUnavailable；当前 GetCMListForConnect
+     *  只提供 WebSocket 节点，因此默认协议改为 WEB_SOCKET。 */
+    private val FALLBACK_WS_SERVERS = listOf(
+        "cmp1-sea1.steamserver.net:443",
+        "cmp1-hkg1.steamserver.net:27024",
+        "cmp2-hkg1.steamserver.net:27025",
+        "cmp1-sgp1.steamserver.net:27024",
+        "cmp1-tyo1.steamserver.net:27024"
     )
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -775,13 +776,17 @@ object SteamService {
             // 关闭 SmartCMServerList 的自动目录拉取：它失败时会同步抛 IOException
             // 把 c.connect() 直接炸断。改由 ensureServerCandidates() 受控拉取 + 保底。
             builder.withDirectoryFetch(false)
-            // 强制走 TCP（27017）。javaSteam 在未登录状态下不发心跳，
-            // 而 Steam 的 WebSocket(443) 通道对匿名空闲连接有约 30 秒硬超时，
-            // 实测 30.02s 必被服务端断开；TCP 通道实测 240s 以上不断。
-            // 登录时要等用户去邮箱取 Steam Guard 验证码，往往会超过 30 秒，
-            // 落在 WebSocket 上就会在提交验证码时抛出 CancellationException
-            // （AsyncJobManager.cancelPendingJobs -> CompletableFuture.cancel）。
-            builder.withProtocolTypes(ProtocolTypes.TCP)
+            // Steam 已把可用 CM 节点迁到 WebSocket，旧版 TCP 节点虽然能连上，
+            // 但 logon 会返回 ServiceUnavailable。这里改用 WebSocket，并注入
+            // 带主动 Ping 的连接实现，避免等待 Guard 验证码时被 30 秒空闲断开。
+            builder.withConnectionFactory(IConnectionFactory { configuration, protocol ->
+                if (protocol.contains(ProtocolTypes.WEB_SOCKET)) {
+                    KeepAliveWebSocketConnection()
+                } else {
+                    IConnectionFactory.DEFAULT.createConnection(configuration, protocol)
+                }
+            })
+            builder.withProtocolTypes(ProtocolTypes.WEB_SOCKET)
         }
         val c = SteamClient(configuration)
         val cm = CallbackManager(c)
@@ -821,26 +826,21 @@ object SteamService {
     }
 
     /**
-     * 确保 SmartCMServerList 里有可用的 TCP 候选节点。
+     * 确保 SmartCMServerList 里有可用的 WebSocket CM 候选节点。
      *
      * 顺序：已为当前 client 准备过 → 7 天内的本地缓存 → 目录服务（受 4s/5s 短超时保护）
-     * → 过期缓存 → 硬编码保底种子。
+     * → 旧版 GetCMList 的 serverlist_websockets → 硬编码保底种子。
      * 任何一步失败都不向调用方抛异常：连不上目录就退化，绝不让 connect() 被炸断。
      */
     private fun ensureServerCandidates(c: SteamClient, forceRefresh: Boolean = false) {
-        // 不能用 c.servers.getAllEndPoints() 判断"是否已有节点"：该方法字节码第一步就是
-        // startFetchingServers() -> resolveServerList(false)，只要磁盘上存在
-        // cm_servers.bin（哪怕已超过 7 天）就会隐式载入并返回非空列表，
-        // 使下面的 7 天新鲜度检查被绕过、缓存日志也永远打不出来。
-        // 改用 preparedClient 记录"已为哪个 SteamClient 准备过节点"。
         if (!forceRefresh && preparedClient === c) return
         val provider = c.configuration.serverListProvider
         val cached: List<ServerRecord> =
             runCatching { provider.fetchServerList() }.getOrDefault(emptyList())
         val lastRefresh: Instant =
             runCatching { provider.lastServerListRefresh }.getOrDefault(Instant.MIN)
-        val hasCachedTcp = cached.any { it.protocolTypes.contains(ProtocolTypes.TCP) }
-        val cacheFresh = hasCachedTcp &&
+        val hasCachedWs = cached.any { it.protocolTypes.contains(ProtocolTypes.WEB_SOCKET) }
+        val cacheFresh = hasCachedWs &&
             runCatching {
                 Duration.between(lastRefresh, Instant.now()) < Duration.ofDays(7)
             }.getOrDefault(false)
@@ -850,38 +850,36 @@ object SteamService {
             fileLog("cm servers loaded from cache (${cached.size})")
             return
         }
-        val fetched = fetchTcpServerCandidates(c)
+        val fetched = fetchWebSocketServerCandidates(c)
         if (fetched.isNotEmpty()) {
             c.servers.replaceList(fetched, true, Instant.now())
             preparedClient = c
             fileLog("cm servers fetched (${fetched.size})")
             return
         }
-        val seeds = fallbackTcpSeeds()
-        if (hasCachedTcp) {
+        val seeds = fallbackWebSocketSeeds()
+        if (hasCachedWs) {
             // 目录接口失败时不能只用缓存：旧缓存可能早已失效，而硬编码种子
-            // 往往还能连上。把种子排在前面，最多三次尝试里优先用它们；
-            // 仍保留缓存作为种子不可用时的后备。
+            // 往往还能连上。把种子排在前面，仍保留缓存作为种子不可用时的后备。
             val merged = (seeds + cached).distinctBy { "${it.host}:${it.port}" }
             c.servers.replaceList(merged, false, lastRefresh)
             fileLog("SteamDirectory unavailable, using fallback seeds (${seeds.size}) + stale cache (${cached.size})")
         } else {
             c.servers.replaceList(seeds, false, Instant.MIN)
-            fileLog("SteamDirectory unavailable, using fallback TCP seeds (${seeds.size})")
+            fileLog("SteamDirectory unavailable, using fallback WebSocket seeds (${seeds.size})")
         }
         preparedClient = c
     }
 
     /**
-     * 获取可用的 TCP CM 节点。
+     * 获取可用的 WebSocket CM 节点。
      *
-     * Steam 已经停止在 GetCMListForConnect 里返回 netfilter/TCP 节点，只返回
-     * type=websockets（端口 27021~27025）。本 App 为了 Steam Guard 输入期间
-     * 保持长连接，强制使用 TCP，因此这里在发现新版接口没有 TCP 节点时，
-     * 改查仍会返回 TCP 节点的旧接口 GetCMList，避免一直复用过期缓存、
-     * 最终落到硬编码种子都进不去的死循环。
+     * 新版 GetCMListForConnect 返回 type=websockets 节点；如果目录服务失败，
+     * 再查旧版 GetCMList 的 serverlist_websockets 字段兜底。
+     * 旧版 serverlist 里的 TCP 节点不再使用：它们目前只完成握手，
+     * 登录会得到 ServiceUnavailable。
      */
-    private fun fetchTcpServerCandidates(c: SteamClient): List<ServerRecord> {
+    private fun fetchWebSocketServerCandidates(c: SteamClient): List<ServerRecord> {
         val records = LinkedHashMap<String, ServerRecord>()
 
         val directory = runCatching { SteamDirectory.load(c.configuration) }
@@ -890,13 +888,11 @@ object SteamService {
             }
             .getOrNull()
         directory
-            ?.filter { it.protocolTypes.contains(ProtocolTypes.TCP) }
+            ?.filter { it.protocolTypes.contains(ProtocolTypes.WEB_SOCKET) }
             ?.forEach { records["${it.host}:${it.port}"] = it }
 
-        // 新版目录接口现在通常只给 WebSocket；旧接口仍返回可用 TCP。
-        // 即使新版给了少量 TCP，也再取一次旧列表合并，避免候选太少。
         if (records.size < 3) {
-            val legacy = runCatching { fetchLegacyTcpServerList(c) }
+            val legacy = runCatching { fetchLegacyWebSocketCandidates(c) }
                 .onFailure {
                     fileLog("GetCMList failed: ${it.javaClass.simpleName}: ${it.message}")
                 }
@@ -904,15 +900,15 @@ object SteamService {
                 .orEmpty()
             legacy.forEach { records["${it.host}:${it.port}"] = it }
             if (legacy.isNotEmpty()) {
-                fileLog("legacy GetCMList returned ${legacy.size} TCP servers")
+                fileLog("legacy GetCMList returned ${legacy.size} WebSocket servers")
             }
         }
 
         return records.values.toList()
     }
 
-    /** 旧版 ISteamDirectory/GetCMList 接口：response.serverlist 是 "ip:port" 字符串数组。 */
-    private fun fetchLegacyTcpServerList(c: SteamClient): List<ServerRecord> {
+    /** 旧版 ISteamDirectory/GetCMList 的 response.serverlist_websockets：host:port 字符串数组。 */
+    private fun fetchLegacyWebSocketCandidates(c: SteamClient): List<ServerRecord> {
         val base = c.configuration.webAPIBaseAddress.trimEnd('/')
         val url = "$base/ISteamDirectory/GetCMList/v1/?cellid=${c.configuration.cellID}&maxcount=32"
         val request = okhttp3.Request.Builder().url(url).build()
@@ -925,19 +921,19 @@ object SteamService {
             if (result.optInt("result", 0) != 1) {
                 throw java.io.IOException("result=${result.optInt("result", 0)}")
             }
-            val servers = result.optJSONArray("serverlist") ?: return emptyList()
+            val servers = result.optJSONArray("serverlist_websockets") ?: return emptyList()
             val out = ArrayList<ServerRecord>(servers.length())
             for (i in 0 until servers.length()) {
                 val endpoint = servers.optString(i, "").trim()
                 if (endpoint.isEmpty()) continue
-                ServerRecord.tryCreateSocketServer(endpoint)?.let { out.add(it) }
+                runCatching { ServerRecord.createWebSocketServer(endpoint) }.getOrNull()?.let { out.add(it) }
             }
             return out
         }
     }
 
-    private fun fallbackTcpSeeds(): List<ServerRecord> =
-        FALLBACK_TCP_SERVERS.mapNotNull { ServerRecord.tryCreateSocketServer(it) }
+    private fun fallbackWebSocketSeeds(): List<ServerRecord> =
+        FALLBACK_WS_SERVERS.mapNotNull { runCatching { ServerRecord.createWebSocketServer(it) }.getOrNull() }
 
     private suspend fun connectAndWait() {
         val c = ensureClient()
