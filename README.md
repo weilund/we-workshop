@@ -49,6 +49,12 @@ App 里有两个不同的网络通道，它们**不共用代理设置**：
 
 如果诊断显示 VPN 已连接但依然超时，多半是节点被 Steam 风控，换节点再试。
 
+> 2026-12 更新：Steam 的 `ISteamDirectory/GetCMListForConnect` 目前可能只返回
+> WebSocket 节点（`type=websockets`）。本项目为了在 Steam Guard 输入期间保持
+> 长连接而强制使用 TCP，因此 v0.6.1 起会在新版接口没有 TCP 节点时，自动回退
+> 查询仍提供 TCP 节点的旧版 `ISteamDirectory/GetCMList`，并重新使用可用节点，
+> 不再一直沿用失效的本地 CM 缓存。
+
 ## 构建
 
 需要 JDK 17 与 Android SDK（compileSdk 35、build-tools 35.0.0）。在根目录创建 `local.properties`：

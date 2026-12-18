@@ -67,13 +67,17 @@ object SteamService {
     /** 连接候选节点的最大尝试次数（每次由 SmartCMServerList 选一个不同节点）。 */
     private const val CONNECT_ATTEMPTS = 3
 
-    /** 目录服务不可用时的保底 CM 节点（TCP 27017），域名可直接解析连接。 */
+    /** 目录服务不可用时的保底 CM 节点（TCP 27017）。前两个域名长期可用，
+     *  后面是 Steam 旧版 GetCMList 接口返回过的 TCP 节点，作为 DNS/接口异常时的兜底。
+     *  注意：新版 GetCMListForConnect 现在只返回 WebSocket 节点，不能再把其中
+     *  的 TCP 过滤结果当作"目录可用"的唯一判据。 */
     private val FALLBACK_TCP_SERVERS = listOf(
         "ext1-sea1.steamserver.net:27017",
-        "cm01-tyo1.cm.steampowered.com:27017",
-        "cm01-sgp1.cm.steampowered.com:27017",
-        "cm01-hkg1.cm.steampowered.com:27017",
-        "ext1-ord1.steamserver.net:27017"
+        "ext1-ord1.steamserver.net:27017",
+        "162.254.195.66:27017",
+        "162.254.193.102:27017",
+        "155.133.248.38:27017",
+        "146.66.152.39:27017"
     )
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -846,23 +850,94 @@ object SteamService {
             fileLog("cm servers loaded from cache (${cached.size})")
             return
         }
-        val fetched = runCatching { SteamDirectory.load(c.configuration) }.getOrNull()
-        if (fetched != null && fetched.any { it.protocolTypes.contains(ProtocolTypes.TCP) }) {
+        val fetched = fetchTcpServerCandidates(c)
+        if (fetched.isNotEmpty()) {
             c.servers.replaceList(fetched, true, Instant.now())
             preparedClient = c
-            fileLog("cm servers fetched from directory (${fetched.size})")
+            fileLog("cm servers fetched (${fetched.size})")
             return
         }
+        val seeds = fallbackTcpSeeds()
         if (hasCachedTcp) {
-            c.servers.replaceList(cached, false, lastRefresh)
-            fileLog("SteamDirectory unavailable, using stale cache (${cached.size})")
+            // 目录接口失败时不能只用缓存：旧缓存可能早已失效，而硬编码种子
+            // 往往还能连上。把种子排在前面，最多三次尝试里优先用它们；
+            // 仍保留缓存作为种子不可用时的后备。
+            val merged = (seeds + cached).distinctBy { "${it.host}:${it.port}" }
+            c.servers.replaceList(merged, false, lastRefresh)
+            fileLog("SteamDirectory unavailable, using fallback seeds (${seeds.size}) + stale cache (${cached.size})")
         } else {
-            val seeds = FALLBACK_TCP_SERVERS.mapNotNull { ServerRecord.tryCreateSocketServer(it) }
             c.servers.replaceList(seeds, false, Instant.MIN)
             fileLog("SteamDirectory unavailable, using fallback TCP seeds (${seeds.size})")
         }
         preparedClient = c
     }
+
+    /**
+     * 获取可用的 TCP CM 节点。
+     *
+     * Steam 已经停止在 GetCMListForConnect 里返回 netfilter/TCP 节点，只返回
+     * type=websockets（端口 27021~27025）。本 App 为了 Steam Guard 输入期间
+     * 保持长连接，强制使用 TCP，因此这里在发现新版接口没有 TCP 节点时，
+     * 改查仍会返回 TCP 节点的旧接口 GetCMList，避免一直复用过期缓存、
+     * 最终落到硬编码种子都进不去的死循环。
+     */
+    private fun fetchTcpServerCandidates(c: SteamClient): List<ServerRecord> {
+        val records = LinkedHashMap<String, ServerRecord>()
+
+        val directory = runCatching { SteamDirectory.load(c.configuration) }
+            .onFailure {
+                fileLog("GetCMListForConnect failed: ${it.javaClass.simpleName}: ${it.message}")
+            }
+            .getOrNull()
+        directory
+            ?.filter { it.protocolTypes.contains(ProtocolTypes.TCP) }
+            ?.forEach { records["${it.host}:${it.port}"] = it }
+
+        // 新版目录接口现在通常只给 WebSocket；旧接口仍返回可用 TCP。
+        // 即使新版给了少量 TCP，也再取一次旧列表合并，避免候选太少。
+        if (records.size < 3) {
+            val legacy = runCatching { fetchLegacyTcpServerList(c) }
+                .onFailure {
+                    fileLog("GetCMList failed: ${it.javaClass.simpleName}: ${it.message}")
+                }
+                .getOrNull()
+                .orEmpty()
+            legacy.forEach { records["${it.host}:${it.port}"] = it }
+            if (legacy.isNotEmpty()) {
+                fileLog("legacy GetCMList returned ${legacy.size} TCP servers")
+            }
+        }
+
+        return records.values.toList()
+    }
+
+    /** 旧版 ISteamDirectory/GetCMList 接口：response.serverlist 是 "ip:port" 字符串数组。 */
+    private fun fetchLegacyTcpServerList(c: SteamClient): List<ServerRecord> {
+        val base = c.configuration.webAPIBaseAddress.trimEnd('/')
+        val url = "$base/ISteamDirectory/GetCMList/v1/?cellid=${c.configuration.cellID}&maxcount=32"
+        val request = okhttp3.Request.Builder().url(url).build()
+        c.configuration.httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw java.io.IOException("HTTP ${response.code}")
+            val body = response.body?.string().orEmpty()
+            val root = JSONObject(body)
+            val result = root.optJSONObject("response")
+                ?: throw java.io.IOException("empty response")
+            if (result.optInt("result", 0) != 1) {
+                throw java.io.IOException("result=${result.optInt("result", 0)}")
+            }
+            val servers = result.optJSONArray("serverlist") ?: return emptyList()
+            val out = ArrayList<ServerRecord>(servers.length())
+            for (i in 0 until servers.length()) {
+                val endpoint = servers.optString(i, "").trim()
+                if (endpoint.isEmpty()) continue
+                ServerRecord.tryCreateSocketServer(endpoint)?.let { out.add(it) }
+            }
+            return out
+        }
+    }
+
+    private fun fallbackTcpSeeds(): List<ServerRecord> =
+        FALLBACK_TCP_SERVERS.mapNotNull { ServerRecord.tryCreateSocketServer(it) }
 
     private suspend fun connectAndWait() {
         val c = ensureClient()
@@ -929,6 +1004,10 @@ object SteamService {
                     EResult.RateLimitExceeded -> throw IllegalStateException("登录尝试过于频繁，请稍后再试")
                     else -> throw IllegalStateException("Steam 登录失败：${cb.result}")
                 }
+            }
+            // 连接已经断开时立刻失败，不必把"正在恢复 Steam 会话…"挂满 90 秒。
+            if (client?.isConnected != true) {
+                throw IllegalStateException("Steam 连接已断开，请检查网络后重试")
             }
             delay(200)
         }
