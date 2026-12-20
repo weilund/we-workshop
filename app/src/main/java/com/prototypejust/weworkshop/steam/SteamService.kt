@@ -217,6 +217,8 @@ object SteamService {
     internal fun steamClient(): SteamClient? = client
     internal fun appsOrThrow(): SteamApps = apps ?: throw IllegalStateException("Steam 正在连接，请稍后重试")
     internal fun contentOrThrow(): SteamContent = content ?: throw IllegalStateException("Steam 正在连接，请稍后重试")
+    /** 是否保存了可自动恢复的登录会话（用于判断“请先登录”是否属于可重试的暂时状态）。 */
+    internal fun hasSavedSession(): Boolean = refreshToken.isNotBlank() && accountName.isNotBlank()
 
     // ---------------- 登录 ----------------
 

@@ -33,8 +33,8 @@ public class Bridge {
         SteamService.setGuardListener(this::pushSteamGuard);
         WorkshopDownloader.setProgressListener(this::pushDownloadProgress);
         DownloadStore.init(activity);
-        // 启动即归档：把「记录说在下载、但进程里没有任务」的条目改成 paused，
-        // 等用户在弹窗里决定是否继续，绝不静默自动开跑。
+        // 启动即归档：把「记录说在下载/上次失败、但进程里没有任务」的条目先改成 paused，
+        // Steam 登录恢复后自动续传（见 pushSteamState）。
         try {
             WorkshopDownloader.markInterruptedAsPaused(activity);
         } catch (Throwable ignored) {
@@ -42,25 +42,27 @@ public class Bridge {
         SteamService.init(activity);
     }
 
-    private boolean interruptedPromptSent = false;
+    private boolean interruptedAutoResumed = false;
 
     private void pushSteamState() {
         final String js = "window.__steamState && window.__steamState(" + SteamService.stateJson() + ")";
         main.post(() -> webView.evaluateJavascript(js, null));
-        // 登录恢复后不再静默续传：把上次被中断的条目交给前端弹窗，由用户选择是否继续。
-        if (!interruptedPromptSent && SteamService.INSTANCE.isLoggedIn()) {
-            interruptedPromptSent = true;
-            String pendingJson;
-            try {
-                pendingJson = WorkshopDownloader.consumeInterruptedPromptJson(activity);
-            } catch (Throwable t) {
-                pendingJson = null;
-            }
-            if (pendingJson != null) {
-                final String promptJs = "window.__promptInterruptedDownloads && window.__promptInterruptedDownloads("
-                        + pendingJson + ")";
-                main.postDelayed(() -> webView.evaluateJavascript(promptJs, null), 600);
-            }
+        // 登录恢复后自动续传上次被系统中断/失败的下载，无需用户手动点继续。
+        if (!interruptedAutoResumed && SteamService.INSTANCE.isLoggedIn()) {
+            interruptedAutoResumed = true;
+            pool.execute(() -> {
+                int resumed = 0;
+                try {
+                    resumed = WorkshopDownloader.autoResumeInterrupted(activity);
+                } catch (Throwable ignored) {
+                }
+                if (resumed > 0) {
+                    final int n = resumed;
+                    main.post(() -> {
+                        toast(n > 1 ? ("正在自动续传 " + n + " 个中断的下载") : "正在自动续传中断的下载");
+                    });
+                }
+            });
         }
     }
 

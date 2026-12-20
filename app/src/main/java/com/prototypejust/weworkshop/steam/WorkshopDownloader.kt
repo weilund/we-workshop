@@ -2,6 +2,9 @@ package com.prototypejust.weworkshop.steam
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -26,10 +29,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.resume
 import java.io.BufferedWriter
 import java.io.Closeable
 import java.io.File
@@ -44,6 +49,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -95,9 +101,9 @@ object WorkshopDownloader {
     private const val EMIT_INTERVAL_MS = 300L
     private const val PERSIST_INTERVAL_MS = 1500L
 
-    /** 真实网络错误的外层轻量重试：最多 1 次，且保留已下载分块。 */
-    private const val OUTER_RETRY_MAX = 1
-    private const val OUTER_RETRY_DELAY_MS = 2000L
+    /** 真实网络错误的外层自动重试：保留已下载分块，指数退避并封顶，直到成功或被用户暂停/取消。 */
+    private const val OUTER_RETRY_BASE_DELAY_MS = 2000L
+    private const val OUTER_RETRY_MAX_DELAY_MS = 30_000L
 
     private const val CANCEL_MSG = "已取消"
     private const val META_FILE = ".meta"
@@ -179,7 +185,7 @@ object WorkshopDownloader {
     private val cancelledItems = ConcurrentHashMap.newKeySet<Long>()
     /** 用户主动暂停的条目：暂停必须保留磁盘分块，绝不清理。 */
     private val pausedItems = ConcurrentHashMap.newKeySet<Long>()
-    /** 本次启动时被判定为「上次被系统杀掉」的条目，用于启动后弹窗询问用户。 */
+    /** 本次启动时被判定为「上次被系统杀掉」的条目，用于登录恢复后自动续传。 */
     private val interruptedAtLaunch = ConcurrentHashMap.newKeySet<Long>()
 
     private val manifests = ConcurrentHashMap<Long, Long>()
@@ -361,11 +367,11 @@ object WorkshopDownloader {
         logFile(context, "remove item=$itemId (all files purged)")
     }
 
-    // ---------------- 启动中断归档（绝不静默偷跑） ----------------
+    // ---------------- 启动中断归档 ----------------
 
     /**
-     * App 启动时调用：把「记录说还在下载、但进程里并没有任务」的条目改成 paused。
-     * 不自动续传——是否继续由用户在弹窗里决定。
+     * App 启动时调用：把「记录说还在下载/上次失败、但进程里并没有任务」的条目先归成 paused，
+     * 等 Steam 登录恢复后由 [autoResumeInterrupted] 自动续传；用户主动暂停的条目不受影响。
      */
     @JvmStatic
     fun markInterruptedAsPaused(context: Context) {
@@ -376,7 +382,8 @@ object WorkshopDownloader {
             val arr = DownloadStore.list()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                if (o.optString("status") != "downloading") continue
+                val st = o.optString("status")
+                if (st != "downloading" && st != "failed") continue
                 val id = o.optLong("id", 0L)
                 if (id <= 0L || isActive(id)) continue
                 val stored = o.optLong("received", 0L)
@@ -384,6 +391,8 @@ object WorkshopDownloader {
                 // 以磁盘上真实存在的分块为准：journal 里累计的字节数可能比记录更准
                 val real = maxOf(stored, journalBytes(ctx, id))
                 val manifest = o.optString("manifest", "").toLongOrNull() ?: 0L
+                // 旧版失败且没留下 manifest 的条目无法自动续传，保持原状等用户从详情页重下
+                if (st == "failed" && manifest <= 0L) continue
                 DownloadStore.upsert(
                     id,
                     o.optString("title", ""),
@@ -399,6 +408,16 @@ object WorkshopDownloader {
         } catch (t: Throwable) {
             Log.w(TAG, "markInterruptedAsPaused failed", t)
         }
+    }
+
+    /** 登录恢复后自动续传本次启动时被系统中断/上次失败的任务，返回实际恢复数量。 */
+    @JvmStatic
+    fun autoResumeInterrupted(context: Context): Int {
+        if (interruptedAtLaunch.isEmpty()) return 0
+        val ids = interruptedAtLaunch.toList()
+        interruptedAtLaunch.clear()
+        val csv = ids.joinToString(",")
+        return resumePaused(context, csv)
     }
 
     /** 取出「启动时被中断」的条目 JSON 供前端弹窗；只取一次，取完即清空。 */
@@ -431,9 +450,9 @@ object WorkshopDownloader {
         return if (first) null else out.toString()
     }
 
-    /** 用户确认继续：按 idsCsv 恢复；为空则恢复全部 paused 条目。 */
+    /** 按 idsCsv 恢复；为空则恢复全部 paused 条目。返回实际开始恢复的任务数。 */
     @JvmStatic
-    fun resumePaused(context: Context, idsCsv: String?) {
+    fun resumePaused(context: Context, idsCsv: String?): Int {
         val ctx = context.applicationContext
         DownloadStore.init(ctx)
         val wanted: List<Long> = if (!idsCsv.isNullOrBlank()) {
@@ -446,6 +465,7 @@ object WorkshopDownloader {
                 if (id > 0L && o.optString("status") == "paused") id else null
             }
         }
+        var resumed = 0
         for (id in wanted) {
             val rec = DownloadStore.get(id) ?: continue
             val manifest = rec.optString("manifest", "").toLongOrNull() ?: 0L
@@ -455,7 +475,9 @@ object WorkshopDownloader {
             }
             logFile(ctx, "resume paused item=$id manifest=$manifest")
             downloadAsync(ctx, id, manifest, rec.optString("title", ""), rec.optString("img", ""))
+            resumed++
         }
+        return resumed
     }
     // ---------------- staging / 缓存 ----------------
 
@@ -605,7 +627,8 @@ object WorkshopDownloader {
         }
 
         val job = CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
-            var attempt = 0
+            var consecutiveFailures = 0
+            var bestReceived = known.received
             try {
                 emit(Progress(itemId, known.received, known.total, "排队中…"))
                 downloadSlots.acquire()
@@ -627,27 +650,39 @@ object WorkshopDownloader {
                                 handleCancelled(context, itemId)
                                 return@launch
                             }
-                            // 3) 真实网络/校验错误：外层最多轻量重试 1 次，保留已下载分块
-                            attempt++
+                            // 3) 真实网络/校验错误：保留已下载分块，自动退避重试直到恢复
                             val cur = lastProgress[itemId] ?: known
-                            Log.e(TAG, "download failed for $itemId (attempt $attempt)", t)
+                            if (cur.received > bestReceived) {
+                                bestReceived = cur.received
+                                consecutiveFailures = 0
+                            }
+                            consecutiveFailures++
+                            Log.e(TAG, "download failed for $itemId (attempt $consecutiveFailures)", t)
                             logFile(
                                 context,
-                                "FAIL item=$itemId manifest=$manifestId attempt=$attempt " +
+                                "FAIL item=$itemId manifest=$manifestId attempt=$consecutiveFailures " +
                                     "received=${cur.received}: ${t.javaClass.simpleName}: ${t.message} " +
                                     "cause=${t.cause?.javaClass?.simpleName}:${t.cause?.message}"
                             )
-                            if (attempt > OUTER_RETRY_MAX) {
+                            if (isPermanentFailure(t)) {
                                 emit(
                                     Progress(
-                                        itemId, cur.received, cur.total, "连接中断",
-                                        error = t.message ?: "下载中断，点击继续可接着下"
+                                        itemId, cur.received, cur.total, "下载失败",
+                                        error = t.message ?: "下载失败，请重试"
                                     )
                                 )
                                 return@launch
                             }
-                            emit(Progress(itemId, cur.received, cur.total, "自动重试 1/1（2 秒后）"))
-                            delay(OUTER_RETRY_DELAY_MS)
+                            if (hasValidatedNetwork(context)) {
+                                val delayMs = outerRetryDelayMs(consecutiveFailures)
+                                val waitSec = ((delayMs + 999L) / 1000L).coerceAtLeast(1L)
+                                emit(Progress(itemId, cur.received, cur.total, "网络异常，${waitSec} 秒后自动重试"))
+                                delay(delayMs)
+                            } else {
+                                // 离线时不空转轮询：挂起等系统通知网络恢复后立即接着下
+                                emit(Progress(itemId, cur.received, cur.total, "等待网络恢复…"))
+                                waitForNetwork(context.applicationContext)
+                            }
                             if (pausedItems.contains(itemId)) {
                                 val c2 = lastProgress[itemId] ?: known
                                 emit(Progress(itemId, c2.received, c2.total, "已暂停", paused = true))
@@ -686,6 +721,68 @@ object WorkshopDownloader {
         val p = lastProgress[itemId]
         runCatching { deleteStaging(context, itemId) }
         emit(Progress(itemId, 0L, p?.total ?: 0L, "已取消", error = CANCEL_MSG))
+    }
+
+    /** 指数退避：2s → 4s → 8s → 16s → 30s 封顶。 */
+    private fun outerRetryDelayMs(attempt: Int): Long {
+        var d = OUTER_RETRY_BASE_DELAY_MS
+        repeat((attempt - 1).coerceIn(0, 5)) {
+            d *= 2L
+            if (d >= OUTER_RETRY_MAX_DELAY_MS) return OUTER_RETRY_MAX_DELAY_MS
+        }
+        return d.coerceAtMost(OUTER_RETRY_MAX_DELAY_MS)
+    }
+
+    /** 重试也不会好的错误：manifest 解密失败、无可用登录会话时的“请先登录”。 */
+    private fun isPermanentFailure(t: Throwable): Boolean {
+        val msg = t.message.orEmpty()
+        if (msg.contains("manifest 文件名解密失败")) return true
+        if (msg.contains("ENOSPC") || msg.contains("No space left", ignoreCase = true) ||
+            msg.contains("空间不足") || msg.contains("EACCES") ||
+            msg.contains("Permission denied", ignoreCase = true)
+        ) return true
+        if (msg.contains("请先登录 Steam") || msg.contains("请先在设置中登录 Steam")) {
+            return !SteamService.hasSavedSession()
+        }
+        return false
+    }
+
+    /** 当前默认网络是否已联网并通过系统连通性校验。 */
+    private fun hasValidatedNetwork(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    /** 挂起等待网络恢复（可被暂停/取消随时取消）。 */
+    private suspend fun waitForNetwork(context: Context) {
+        if (hasValidatedNetwork(context)) return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        suspendCancellableCoroutine<Unit> { cont ->
+            val done = AtomicBoolean(false)
+            var cb: ConnectivityManager.NetworkCallback? = null
+            fun finish() {
+                if (hasValidatedNetwork(context) && done.compareAndSet(false, true)) {
+                    cb?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+                    if (cont.isActive) cont.resume(Unit)
+                }
+            }
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { finish() }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { finish() }
+            }
+            cb = callback
+            cont.invokeOnCancellation { runCatching { cm.unregisterNetworkCallback(callback) } }
+            try {
+                cm.registerDefaultNetworkCallback(callback)
+            } catch (t: Throwable) {
+                if (done.compareAndSet(false, true) && cont.isActive) cont.resume(Unit)
+                return@suspendCancellableCoroutine
+            }
+            finish()
+        }
     }
     // ---------------- 核心下载 ----------------
 

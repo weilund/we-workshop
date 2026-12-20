@@ -905,7 +905,7 @@ function renderDownloads() {
     else if (status === 'paused') {
       statusText = '已暂停 ' + pct + '%' + (liveReceived > 0 ? ('（已下 ' + fmtSize(liveReceived) + '）') : '');
     } else if (status === 'failed') {
-      statusText = pct > 0 ? ('已中断 ' + pct + '%（点继续接着下）') : '失败';
+      statusText = pct > 0 ? ('已中断 ' + pct + '%') : '失败';
     } else if (status === 'canceled') statusText = '已取消';
     else {
       statusText = (lp && lp.phase) ? (lp.phase + ' · ' + pct + '%') : ('下载中 ' + pct + '%');
