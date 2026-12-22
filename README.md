@@ -89,3 +89,7 @@ sdk.dir=/path/to/android-sdk
 ---
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+
+## License
+
+[MITNC-1.0](LICENSE) (MIT + NO CLAUDE License) — MIT-style permissive terms for everyone except Anthropic, PBC and its affiliates. See [LICENSE](LICENSE).
