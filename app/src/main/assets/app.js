@@ -276,9 +276,9 @@ function handleFilterScroll() {
   const delta = y - lastFilterScrollY;
   lastFilterScrollY = y;
   if (filtersCollapsed) return;
-  // 回顶或滚回到展开基准点之上：清除旧的展开基准，
-  // 否则在 1000px 展开后回顶再下滑会被旧基准挡住，无法正常收起
-  if (y < FILTER_COLLAPSE_MIN_SCROLL || (delta < 0 && y <= filterExpandBaseY)) {
+  // 仅在回到顶部区域时清除旧的展开基准，
+  // 避免 1000px 展开后回顶再下滑被旧基准挡住；轻微上滑（如 1000→999）不清零，防止误收起
+  if (y < FILTER_COLLAPSE_MIN_SCROLL) {
     filterExpandBaseY = 0;
   }
   if (delta <= 0) return;
