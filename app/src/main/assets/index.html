@@ -22,30 +22,36 @@
     <button id="downloadsBtn" class="icon-btn" title="下载列表">⤓</button>
     <button id="settingsBtn" class="icon-btn" title="设置">⚙</button>
   </div>
-  <div class="tabs" id="sortTabs">
-    <button class="tab active" data-sort="trend">趋势</button>
-    <button class="tab" data-sort="mostrecent">最新</button>
-    <button class="tab" data-sort="toprated">最高评分</button>
+  <div id="filterPanel" class="filter-panel">
+    <div class="tabs" id="sortTabs">
+      <button class="tab active" data-sort="trend">趋势</button>
+      <button class="tab" data-sort="mostrecent">最新</button>
+      <button class="tab" data-sort="toprated">最高评分</button>
+    </div>
+    <div class="chips" id="typeChips">
+      <button class="chip active" data-tag="">全部</button>
+      <button class="chip" data-tag="Scene">场景</button>
+      <button class="chip" data-tag="Video">视频</button>
+      <button class="chip" data-tag="Application">应用</button>
+      <button class="chip" data-tag="Web">网页</button>
+    </div>
+    <div class="chips" id="catChips">
+      <button class="chip active" data-cat="">全部类型</button>
+      <button class="chip" data-cat="Wallpaper">壁纸</button>
+      <button class="chip" data-cat="Preset">预设</button>
+      <button class="chip" data-cat="Asset">资源</button>
+    </div>
+    <div class="chips" id="ageChips">
+      <button class="chip active" data-age="">全部分级</button>
+      <button class="chip" data-age="Everyone">所有人</button>
+      <button class="chip" data-age="Questionable">问题内容</button>
+      <button class="chip" data-age="Mature">成人</button>
+    </div>
   </div>
-  <div class="chips" id="typeChips">
-    <button class="chip active" data-tag="">全部</button>
-    <button class="chip" data-tag="Scene">场景</button>
-    <button class="chip" data-tag="Video">视频</button>
-    <button class="chip" data-tag="Application">应用</button>
-    <button class="chip" data-tag="Web">网页</button>
-  </div>
-  <div class="chips" id="catChips">
-    <button class="chip active" data-cat="">全部类型</button>
-    <button class="chip" data-cat="Wallpaper">壁纸</button>
-    <button class="chip" data-cat="Preset">预设</button>
-    <button class="chip" data-cat="Asset">资源</button>
-  </div>
-  <div class="chips" id="ageChips">
-    <button class="chip active" data-age="">全部分级</button>
-    <button class="chip" data-age="Everyone">所有人</button>
-    <button class="chip" data-age="Questionable">问题内容</button>
-    <button class="chip" data-age="Mature">成人</button>
-  </div>
+  <button id="filterExpandBar" class="filter-expand-bar" type="button"
+          aria-label="展开筛选" aria-expanded="true">
+    <span class="filter-expand-arrow" aria-hidden="true"></span>
+  </button>
 </header>
 
 <main id="list"></main>

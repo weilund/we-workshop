@@ -245,6 +245,54 @@ function scrollToTop() {
   } catch (e) { /* ignore */ }
 }
 
+/* ---- 顶部筛选区：向下滚动自动收起，点击长条按钮展开 ---- */
+const FILTER_COLLAPSE_MIN_SCROLL = 48;
+const FILTER_EXPAND_COLLAPSE_DELTA = 48;
+let filtersCollapsed = false;
+let filterExpandBaseY = 0;
+let lastFilterScrollY = window.scrollY || 0;
+let filterScrollScheduled = false;
+
+function setFiltersCollapsed(collapsed) {
+  const header = document.getElementById('header');
+  const panel = document.getElementById('filterPanel');
+  const bar = document.getElementById('filterExpandBar');
+  if (!header || !panel || !bar) return;
+  filtersCollapsed = !!collapsed;
+  header.classList.toggle('filters-collapsed', filtersCollapsed);
+  panel.classList.toggle('collapsed', filtersCollapsed);
+  bar.setAttribute('aria-expanded', filtersCollapsed ? 'false' : 'true');
+  if (!filtersCollapsed) {
+    // 记下展开时的滚动位置：停在已滚动位置展开后，需再明显向下滚动才会收起
+    const y = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
+    filterExpandBaseY = y;
+    lastFilterScrollY = y;
+  }
+}
+
+function handleFilterScroll() {
+  filterScrollScheduled = false;
+  const y = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
+  const delta = y - lastFilterScrollY;
+  lastFilterScrollY = y;
+  if (filtersCollapsed || delta <= 0) return;
+  const threshold = Math.max(FILTER_COLLAPSE_MIN_SCROLL, filterExpandBaseY + FILTER_EXPAND_COLLAPSE_DELTA);
+  if (y > threshold) setFiltersCollapsed(true);
+}
+
+window.addEventListener('scroll', () => {
+  if (filterScrollScheduled) return;
+  filterScrollScheduled = true;
+  if (window.requestAnimationFrame) requestAnimationFrame(handleFilterScroll);
+  else setTimeout(handleFilterScroll, 16);
+}, { passive: true });
+
+(function setupFilterCollapseBar() {
+  const bar = document.getElementById('filterExpandBar');
+  if (!bar) return;
+  bar.onclick = () => setFiltersCollapsed(false);
+})();
+
 /* 组内并集、组间交集：
    每组取一个标签组成一个查询（组内多选拆成多次查询再合并），组与组之间仍是 AND */
 function groupOptions(id, dataKey) {
