@@ -71,6 +71,11 @@
     <div class="detail-content">
       <h2 id="detailTitle"></h2>
       <div id="detailSub" class="detail-sub"></div>
+      <div id="detailUploader" class="detail-uploader hidden">
+        <img id="detailAvatar" class="uploader-avatar hidden" src="" alt="">
+        <span class="uploader-label">上传者</span>
+        <button id="detailUploaderName" type="button" class="uploader-name"></button>
+      </div>
       <div id="detailTags" class="detail-tags"></div>
       <div id="detailDesc" class="detail-desc"></div>
       <div id="dlProgress" class="dl-progress hidden">
@@ -81,6 +86,27 @@
         <button id="openSteamBtn" class="btn-primary">在 Steam 中打开</button>
         <button id="downloadBtn" class="btn-ghost hidden">下载到手机</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<div id="creator" class="modal creator-modal hidden">
+  <div class="modal-backdrop" onclick="closeCreator()"></div>
+  <div class="modal-body creator-body" id="creatorBody">
+    <button class="modal-close" onclick="closeCreator()">✕</button>
+    <div class="creator-header">
+      <img id="creatorAvatar" class="creator-avatar hidden" src="" alt="">
+      <div class="creator-header-text">
+        <div id="creatorName" class="creator-name"></div>
+        <div id="creatorSub" class="creator-sub"></div>
+      </div>
+    </div>
+    <div id="creatorGrid" class="creator-grid"></div>
+    <div id="creatorStatus" class="status"></div>
+    <div class="pager creator-pager" id="creatorPager">
+      <button id="creatorPrevBtn">上一页</button>
+      <span id="creatorPageInfo">第 1 页</span>
+      <button id="creatorNextBtn">下一页</button>
     </div>
   </div>
 </div>

@@ -164,6 +164,153 @@ public class Bridge {
         });
     }
 
+    /**
+     * 上传者展示信息（昵称 / 头像）。
+     * 登录态走 Steam 统一消息 Player.GetPlayerLinkDetails；未登录或失败时退回网页公开资料。
+     */
+    @JavascriptInterface
+    public void userInfo(String steamId, final String cb) {
+        pool.execute(() -> {
+            String sid = steamId == null ? "" : steamId.trim();
+            JSONObject out = new JSONObject();
+            try {
+                out.put("ok", true);
+                out.put("steamId", sid);
+                out.put("name", "");
+                out.put("avatar", "");
+            } catch (Exception ignored) {
+            }
+            if (sid.isEmpty() || !sid.matches("\\d{5,20}")) {
+                reply(cb, out.toString());
+                return;
+            }
+            // 1) 登录态：Steam 客户端接口，不依赖 steamcommunity.com
+            if (SteamService.INSTANCE.isLoggedIn()) {
+                try {
+                    String r = SteamService.getPlayerSummaries(new long[]{Long.parseLong(sid)});
+                    JSONObject users = new JSONObject(r).optJSONObject("users");
+                    JSONObject u = users == null ? null : users.optJSONObject(sid);
+                    if (u != null && !u.optString("name", "").isEmpty()) {
+                        out.put("name", u.optString("name", ""));
+                        out.put("avatar", u.optString("avatar", ""));
+                        reply(cb, out.toString());
+                        return;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            // 2) 网页公开资料：?xml=1 体积小，公开资料直接给昵称与头像
+            try {
+                String xml = HttpClient.get("https://steamcommunity.com/profiles/" + sid + "/?xml=1");
+                String name = firstGroup(xml, "<steamID><!\\[CDATA\\[(.*?)\\]\\]></steamID>");
+                if (name.isEmpty()) {
+                    name = firstGroup(xml, "<steamID>([^<]*)</steamID>");
+                }
+                String avatar = firstGroup(xml,
+                        "<avatarMedium><!\\[CDATA\\[(.*?)\\]\\]></avatarMedium>");
+                if (!name.isEmpty()) {
+                    out.put("name", htmlUnescape(name.trim()));
+                    out.put("avatar", htmlUnescape(avatar.trim()));
+                    reply(cb, out.toString());
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+            // 3) 个人主页 HTML 兜底（私有资料时 xml 里可能没有昵称）
+            try {
+                String html = HttpClient.get("https://steamcommunity.com/profiles/" + sid + "/");
+                String name = firstGroup(html, "<title>\\s*Steam Community\\s*::\\s*([^<]*)</title>");
+                if (name.startsWith("Error") || name.startsWith("错误")) {
+                    name = "";
+                }
+                if (!name.isEmpty()) {
+                    out.put("name", htmlUnescape(name.trim()));
+                    reply(cb, out.toString());
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+            // 全部失败：返回 ok 但 name 为空，前端退化为显示 SteamID
+            reply(cb, out.toString());
+        });
+    }
+
+    /**
+     * 上传者的作品列表。
+     * 登录态走 Steam 统一消息 PublishedFileService.GetUserFiles；
+     * 未登录或 RPC 失败时回退到个人工坊页网页解析。
+     */
+    @JavascriptInterface
+    public void userFiles(String steamId, String page, String sort, final String cb) {
+        pool.execute(() -> {
+            String sid = steamId == null ? "" : steamId.trim();
+            if (sid.isEmpty() || !sid.matches("\\d{5,20}")) {
+                reply(cb, "{\"ok\":false,\"error\":\"无效的 Steam ID\"}");
+                return;
+            }
+            int pg = 1;
+            try {
+                pg = Math.max(1, Integer.parseInt(page == null ? "1" : page.trim()));
+            } catch (Exception ignored) {
+            }
+            String sm = (sort == null || sort.trim().isEmpty()) ? "lastupdated" : sort.trim();
+            String rpcErr = null;
+            if (SteamService.INSTANCE.isLoggedIn()) {
+                try {
+                    String r = SteamService.getUserFiles(Long.parseLong(sid), pg, 30, sm);
+                    JSONObject o = new JSONObject(r);
+                    if (o.optBoolean("ok", false)) {
+                        reply(cb, o.toString());
+                        return;
+                    }
+                } catch (Throwable t) {
+                    rpcErr = t.getClass().getSimpleName() + ": " + t.getMessage();
+                }
+            }
+            // 网页降级：个人工坊页（结构与浏览页不同，由 parseUserFiles 解析）
+            try {
+                String encodedSort = java.net.URLEncoder.encode(sm, "UTF-8");
+                String html = HttpClient.get("https://steamcommunity.com/profiles/" + sid
+                        + "/myworkshopfiles/?appid=431960&numperpage=30&p=" + pg
+                        + "&sortmethod=" + encodedSort);
+                reply(cb, WorkshopParser.parseUserFiles(html));
+            } catch (Exception e) {
+                String msg = e.getClass().getSimpleName() + ": " + e.getMessage();
+                if (rpcErr != null) {
+                    msg = msg + "（Steam 接口： " + rpcErr + "）";
+                }
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("ok", false);
+                    o.put("error", msg);
+                    reply(cb, o.toString());
+                } catch (Exception ex) {
+                    reply(cb, "{\"ok\":false,\"error\":\"unknown\"}");
+                }
+            }
+        });
+    }
+
+    private static String firstGroup(String src, String regex) {
+        if (src == null) {
+            return "";
+        }
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(regex, java.util.regex.Pattern.DOTALL).matcher(src);
+            return m.find() ? (m.group(1) == null ? "" : m.group(1)) : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String htmlUnescape(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'");
+    }
+
     @JavascriptInterface
     public String steamState() {
         return SteamService.stateJson();

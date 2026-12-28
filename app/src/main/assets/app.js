@@ -26,9 +26,13 @@ const state = {
   items: [],
   details: {},
   detailId: null,
+  detailFromCreator: false,
   downloads: {},
   loading: false,
   dataSource: null,
+  userInfo: {},
+  userInfoPending: {},
+  creator: null,
 };
 
 /* ---- 筛选状态持久化：重开 App 记住上次的排序/类型/分类/分级/搜索 ---- */
@@ -171,49 +175,55 @@ function setStatus(text, isError, showRetry) {
   }
 }
 
+/* 构建一张工坊卡片（主列表与上传者作品页共用） */
+function buildCard(it, d, onClick) {
+  d = d || {};
+  const tags = (d.tags || []).map((t) => t.name);
+  const typeTag = tags.find((t) => ['Scene', 'Video', 'Application', 'Web'].includes(t));
+
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.onclick = onClick;
+
+  const thumb = document.createElement('div');
+  thumb.className = 'thumb';
+  const img = document.createElement('img');
+  img.loading = 'lazy';
+  img.src = it.img || d.preview_url || '';
+  img.alt = it.title || d.title || '';
+  thumb.appendChild(img);
+  if (typeTag) {
+    const badge = document.createElement('span');
+    badge.className = 'type-badge';
+    badge.textContent = typeLabel(typeTag);
+    thumb.appendChild(badge);
+  }
+
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const title = document.createElement('div');
+  title.className = 'title';
+  title.textContent = it.title || d.title || '(无标题)';
+  const sub = document.createElement('div');
+  sub.className = 'sub';
+  const subParts = [];
+  if (it.author) subParts.push(it.author);
+  if (d.subscriptions) subParts.push(fmtNum(d.subscriptions) + ' 订阅');
+  sub.textContent = subParts.join(' · ');
+  meta.appendChild(title);
+  meta.appendChild(sub);
+
+  card.appendChild(thumb);
+  card.appendChild(meta);
+  return card;
+}
+
 function render() {
   const list = document.getElementById('list');
   const frag = document.createDocumentFragment();
   state.items.forEach((it) => {
     const d = state.details[String(it.id)] || {};
-    const tags = (d.tags || []).map((t) => t.name);
-    const typeTag = tags.find((t) => ['Scene', 'Video', 'Application', 'Web'].includes(t));
-
-    const card = document.createElement('div');
-    card.className = 'card';
-    card.onclick = () => openDetail(it.id);
-
-    const thumb = document.createElement('div');
-    thumb.className = 'thumb';
-    const img = document.createElement('img');
-    img.loading = 'lazy';
-    img.src = it.img || d.preview_url || '';
-    img.alt = it.title || '';
-    thumb.appendChild(img);
-    if (typeTag) {
-      const badge = document.createElement('span');
-      badge.className = 'type-badge';
-      badge.textContent = typeLabel(typeTag);
-      thumb.appendChild(badge);
-    }
-
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-    const title = document.createElement('div');
-    title.className = 'title';
-    title.textContent = it.title || d.title || '(无标题)';
-    const sub = document.createElement('div');
-    sub.className = 'sub';
-    const subParts = [];
-    if (it.author) subParts.push(it.author);
-    if (d.subscriptions) subParts.push(fmtNum(d.subscriptions) + ' 订阅');
-    sub.textContent = subParts.join(' · ');
-    meta.appendChild(title);
-    meta.appendChild(sub);
-
-    card.appendChild(thumb);
-    card.appendChild(meta);
-    frag.appendChild(card);
+    frag.appendChild(buildCard(it, d, () => openDetail(it.id)));
   });
   list.innerHTML = '';
   list.appendChild(frag);
@@ -368,7 +378,90 @@ async function loadPage(opts) {
   setTimeout(scrollToTop, 60);
 }
 
+let detailFillSeq = 0;
+
+/* 上传者 SteamID 是否有效 */
+function isValidSteamId(id) {
+  id = String(id || '').trim();
+  return /^\d{5,20}$/.test(id) && id !== '0';
+}
+
+/* 读取上传者昵称/头像：原生优先走 Steam 接口，未登录时抓网页公开资料；JS 侧缓存 */
+function fetchUserInfo(steamId) {
+  steamId = String(steamId || '').trim();
+  if (state.userInfo[steamId]) return Promise.resolve(state.userInfo[steamId]);
+  if (state.userInfoPending[steamId]) return state.userInfoPending[steamId];
+  const p = callBridge('userInfo', steamId).then((r) => {
+    delete state.userInfoPending[steamId];
+    const info = {
+      ok: !!(r && r.ok),
+      steamId: steamId,
+      name: (r && r.name) || '',
+      avatar: (r && r.avatar) || '',
+    };
+    // 只缓存成功拿到昵称的结果，失败时允许下次重试
+    if (info.name) state.userInfo[steamId] = info;
+    return info;
+  });
+  state.userInfoPending[steamId] = p;
+  return p;
+}
+
+function fillUploader(d, seq) {
+  const box = document.getElementById('detailUploader');
+  const avatarEl = document.getElementById('detailAvatar');
+  const nameBtn = document.getElementById('detailUploaderName');
+  if (!box || !avatarEl || !nameBtn) return;
+  const creator = String(d.creator || '').trim();
+  const knownAuthor = String(d.author || '').trim();
+  if (!isValidSteamId(creator)) {
+    // 没有可用的 SteamID：有网页作者名就静态展示，不可点击
+    avatarEl.removeAttribute('src');
+    avatarEl.classList.add('hidden');
+    if (knownAuthor) {
+      box.classList.remove('hidden');
+      nameBtn.textContent = knownAuthor;
+      nameBtn.disabled = true;
+      nameBtn.classList.add('static');
+      nameBtn.onclick = null;
+    } else {
+      box.classList.add('hidden');
+      nameBtn.onclick = null;
+    }
+    return;
+  }
+  const cached = state.userInfo[creator];
+  box.classList.remove('hidden');
+  nameBtn.disabled = false;
+  nameBtn.classList.remove('static');
+  nameBtn.textContent = (cached && cached.name) || knownAuthor || ('Steam 用户 ' + creator);
+  if (cached && cached.avatar) {
+    avatarEl.src = cached.avatar;
+    avatarEl.classList.remove('hidden');
+  } else {
+    avatarEl.removeAttribute('src');
+    avatarEl.classList.add('hidden');
+  }
+  const open = () => openCreator(creator, nameBtn.textContent, (state.userInfo[creator] && state.userInfo[creator].avatar) || '');
+  nameBtn.onclick = open;
+  if (!cached || !cached.name) {
+    fetchUserInfo(creator).then((info) => {
+      // 详情页已切换到其他条目 / 已关闭：丢弃过期结果，避免覆盖新条目的上传者行
+      if (seq !== detailFillSeq || state.detailId == null) return;
+      if (info && info.name) {
+        nameBtn.textContent = info.name;
+        nameBtn.onclick = () => openCreator(creator, info.name, info.avatar || '');
+        if (info.avatar) {
+          avatarEl.src = info.avatar;
+          avatarEl.classList.remove('hidden');
+        }
+      }
+    });
+  }
+}
+
 function fillDetail(d) {
+  const seq = ++detailFillSeq;
   const img = document.getElementById('detailImg');
   img.src = d.preview_url || d.img || '';
   document.getElementById('detailTitle').textContent = d.title || '';
@@ -379,6 +472,8 @@ function fillDetail(d) {
   if (d.file_size) parts.push(fmtSize(d.file_size));
   if (d.time_created) parts.push(fmtDate(d.time_created) + ' 发布');
   document.getElementById('detailSub').textContent = parts.join(' · ');
+
+  fillUploader(d, seq);
 
   const tagBox = document.getElementById('detailTags');
   tagBox.innerHTML = '';
@@ -488,18 +583,26 @@ function resetDetailProgress(id) {
   }
 }
 
-async function openDetail(id, hint, fromDownloads) {
+async function openDetail(id, hint, fromDownloads, fromCreator) {
   state.detailId = id;
   state.detailFromDownloads = !!fromDownloads;
+  state.detailFromCreator = !!fromCreator;
   syncActiveDownloads();
   const key = String(id);
   const item = state.items.find((i) => String(i.id) === key) || {};
   const known = state.details[key] || state.details[id] || {};
-  fillDetail(Object.assign({
+  const base = {
     id: key,
     title: (hint && hint.title) || item.title,
     preview_url: (hint && hint.img) || item.img,
-  }, known));
+    author: (hint && hint.author) || item.author || '',
+  };
+  const merged = Object.assign(base, known);
+  // 详情接口还没返回时先用上传者页带进来的 SteamID 兜底，避免上传者行闪没了
+  if (!isValidSteamId(merged.creator) && hint && isValidSteamId(hint.creator)) {
+    merged.creator = hint.creator;
+  }
+  fillDetail(merged);
   // WebView 重建（切后台被回收等）后内存里可能没有进度记录，
   // 此时从原生下载器恢复一次，避免「列表在下载但详情页没有进度条」。
   if (window.Bridge.downloadState) {
@@ -520,7 +623,15 @@ async function openDetail(id, hint, fromDownloads) {
     if (r && r.ok && r.items && (r.items[key] || r.items[id])) {
       state.details[key] = r.items[key] || r.items[id];
       if (String(state.detailId) === key) {
-        fillDetail(Object.assign({ id: key, title: (hint && hint.title) || item.title }, state.details[key]));
+        const full = Object.assign({
+          id: key,
+          title: (hint && hint.title) || item.title,
+          author: (hint && hint.author) || item.author || '',
+        }, state.details[key]);
+        if (!isValidSteamId(full.creator) && hint && isValidSteamId(hint.creator)) {
+          full.creator = hint.creator;
+        }
+        fillDetail(full);
       }
       render();
     }
@@ -530,6 +641,13 @@ async function openDetail(id, hint, fromDownloads) {
 function closeDetail() {
   state.detailId = null;
   document.getElementById('detail').classList.add('hidden');
+  // 从上传者作品页点入的详情，关闭后回到上传者作品页（保留页码/滚动位置）
+  if (state.detailFromCreator && state.creator) {
+    state.detailFromCreator = false;
+    reopenCreatorModal();
+    return;
+  }
+  state.detailFromCreator = false;
   // 从下载列表点入的详情，关闭后回到下载列表而不是主界面
   if (state.detailFromDownloads) {
     state.detailFromDownloads = false;
@@ -537,10 +655,263 @@ function closeDetail() {
   }
 }
 
+/* ---- 上传者作品页 ---- */
+const CREATOR_PAGE_SIZE = 30;
+
+function renderCreatorHeader() {
+  const c = state.creator;
+  if (!c) return;
+  const nameEl = document.getElementById('creatorName');
+  const subEl = document.getElementById('creatorSub');
+  const avatarEl = document.getElementById('creatorAvatar');
+  if (nameEl) nameEl.textContent = c.name || ('Steam 用户 ' + c.id);
+  let sub = '';
+  if (c.loading && !c.total) sub = '正在加载 TA 的作品…';
+  else if (c.total > 0) sub = '共 ' + fmtNum(c.total) + ' 个上传内容';
+  else sub = '上传者主页';
+  if (subEl) subEl.textContent = sub;
+  if (avatarEl) {
+    if (c.avatar) {
+      avatarEl.src = c.avatar;
+      avatarEl.classList.remove('hidden');
+    } else {
+      avatarEl.removeAttribute('src');
+      avatarEl.classList.add('hidden');
+    }
+  }
+}
+
+function setCreatorStatus(text, isError, showRetry) {
+  const el = document.getElementById('creatorStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'status' + (isError ? ' error' : '');
+  if (showRetry) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'status-retry-btn';
+    btn.textContent = '点击重试';
+    btn.onclick = () => {
+      if (state.creator) loadCreatorPage(state.creator.page || 1);
+    };
+    el.appendChild(btn);
+  }
+}
+
+function renderCreatorPager() {
+  const c = state.creator;
+  if (!c) return;
+  const totalPages = c.total > 0 ? Math.min(Math.ceil(c.total / CREATOR_PAGE_SIZE), MAX_PAGE) : 0;
+  const info = document.getElementById('creatorPageInfo');
+  if (info) {
+    info.textContent = '第 ' + c.page + ' 页' + (totalPages ? ' / 共 ' + totalPages + ' 页' : '');
+  }
+  const prev = document.getElementById('creatorPrevBtn');
+  const next = document.getElementById('creatorNextBtn');
+  if (prev) prev.disabled = c.page <= 1 || c.loading || !!c.error;
+  if (next) next.disabled = c.loading || !!c.error || (totalPages > 0 ? c.page >= totalPages : c.items.length < CREATOR_PAGE_SIZE);
+  const pager = document.getElementById('creatorPager');
+  if (pager) pager.classList.toggle('hidden', !c.error && !c.total && c.items.length < CREATOR_PAGE_SIZE && c.page === 1);
+}
+
+function renderCreatorList() {
+  const grid = document.getElementById('creatorGrid');
+  const c = state.creator;
+  if (!grid || !c) return;
+  const frag = document.createDocumentFragment();
+  (c.items || []).forEach((it) => {
+    const d = state.details[String(it.id)] || it;
+    const card = buildCard(it, d, () => openCreatorItem(it));
+    if (String(it.id) === String(state.creatorOriginId || '')) {
+      card.classList.add('creator-current');
+    }
+    frag.appendChild(card);
+  });
+  grid.innerHTML = '';
+  grid.appendChild(frag);
+}
+
+async function loadCreatorPage(page) {
+  const c = state.creator;
+  if (!c) return;
+  page = Math.max(1, Number(page) || 1);
+  const seq = ++c.seq;
+  c.loading = true;
+  c.error = '';
+  c.page = page;
+  renderCreatorHeader();
+  renderCreatorPager();
+  document.getElementById('creatorGrid').innerHTML = '';
+  setCreatorStatus('加载中…', false, false);
+  const r = await callBridge('userFiles', c.id, String(page), 'lastupdated');
+  // 期间切换了上传者 / 重新请求：丢弃过期结果，避免串数据
+  if (!state.creator || state.creator !== c || state.creator.id !== c.id || seq !== c.seq) return;
+  c.loading = false;
+  if (!r || !r.ok) {
+    c.error = (r && r.error) || '未知错误';
+    c.items = [];
+    c.total = 0;
+    renderCreatorHeader();
+    renderCreatorPager();
+    setCreatorStatus('加载失败：' + c.error, true, true);
+    return;
+  }
+  let items = r.items || [];
+  let total = Number(r.total) || 0;
+  if (!total && page === 1 && items.length < CREATOR_PAGE_SIZE) total = items.length;
+  if (total > 0 && items.length === 0 && page > 1) {
+    // 页码越界（作品被删/总数变化）：回退到第一页
+    c.loading = false;
+    loadCreatorPage(1);
+    return;
+  }
+  c.items = items;
+  c.total = total;
+  // 登录态接口已带回完整详情字段，顺手写入缓存，点开详情不用再请求一次；
+  // 同时补齐上传者信息，保证从上传者页点进详情时上传者行可用
+  items.forEach((it) => {
+    if (!it) return;
+    if (!isValidSteamId(it.creator)) it.creator = c.id;
+    if (!it.author && c.name) it.author = c.name;
+    if (it.file_size !== undefined) state.details[String(it.id)] = it;
+  });
+  renderCreatorHeader();
+  renderCreatorList();
+  renderCreatorPager();
+  setCreatorStatus(items.length ? '' : '没有找到 TA 的上传内容', false, false);
+  const body = document.getElementById('creatorBody');
+  if (body) body.scrollTop = 0;
+}
+
+function applyCreatorUserInfo(c) {
+  fetchUserInfo(c.id).then((info) => {
+    if (!state.creator || state.creator !== c) return;
+    if (!info || (!info.name && !info.avatar)) return;
+    if (info.name) c.name = info.name;
+    if (info.avatar) c.avatar = info.avatar;
+    renderCreatorHeader();
+    // 详情页上传者行同步刷新（头像/昵称）
+    const nameEl = document.getElementById('detailUploaderName');
+    const avatarEl = document.getElementById('detailAvatar');
+    if (nameEl && state.detailId != null) {
+      const d = state.details[String(state.detailId)];
+      if (d && String(d.creator || '') === c.id) {
+        nameEl.textContent = c.name;
+        nameEl.onclick = () => openCreator(c.id, c.name, c.avatar || '');
+        if (avatarEl && c.avatar) {
+          avatarEl.src = c.avatar;
+          avatarEl.classList.remove('hidden');
+        }
+      }
+    }
+  });
+}
+
+function saveCreatorScroll() {
+  const c = state.creator;
+  const modal = document.getElementById('creator');
+  const body = document.getElementById('creatorBody');
+  // 弹层隐藏（被详情页盖住/关闭）时读到的 scrollTop 恒为 0，不能覆盖已保存的位置
+  if (c && body && modal && !modal.classList.contains('hidden')) {
+    c.scrollTop = body.scrollTop || 0;
+  }
+}
+
+function showCreatorModal() {
+  document.getElementById('creator').classList.remove('hidden');
+  const c = state.creator;
+  const body = document.getElementById('creatorBody');
+  if (body) body.scrollTop = (c && c.scrollTop) || 0;
+}
+
+function reopenCreatorModal() {
+  if (!state.creator) return;
+  renderCreatorHeader();
+  showCreatorModal();
+}
+
+async function openCreator(steamId, name, avatar) {
+  steamId = String(steamId || '').trim();
+  if (!isValidSteamId(steamId)) return;
+  const originId = state.detailId != null ? String(state.detailId) : '';
+  saveCreatorScroll(); // 覆盖前先保存旧上传者页面的滚动位置
+  let c = state.creator;
+  if (!c || c.id !== steamId) {
+    c = {
+      id: steamId,
+      name: name || '',
+      avatar: avatar || '',
+      page: 1,
+      total: 0,
+      items: [],
+      loading: false,
+      error: '',
+      seq: 0,
+      scrollTop: 0,
+    };
+    state.creator = c;
+    state.creatorOriginId = originId;
+  } else {
+    if (name) c.name = name;
+    if (avatar) c.avatar = avatar;
+    // 从别的条目再次点开同一位上传者：保留列表与页码，只更新来源条目
+    if (originId) state.creatorOriginId = originId;
+  }
+  renderCreatorHeader();
+  showCreatorModal();
+  document.getElementById('creatorBody').scrollTop = c.scrollTop || 0;
+  applyCreatorUserInfo(c);
+  if (!c.items.length && !c.loading) {
+    await loadCreatorPage(c.page || 1);
+  } else {
+    renderCreatorList();
+    renderCreatorPager();
+  }
+}
+
+function closeCreator() {
+  saveCreatorScroll();
+  document.getElementById('creator').classList.add('hidden');
+}
+
+function openCreatorItem(it) {
+  if (!it || !it.id) return;
+  saveCreatorScroll();
+  const c = state.creator;
+  document.getElementById('creator').classList.add('hidden');
+  openDetail(it.id, {
+    title: it.title,
+    img: it.img,
+    creator: it.creator || (c && c.id) || '',
+    author: it.author || (c && c.name) || '',
+  }, false, true);
+}
+
+/* 上传者作品页翻页 */
+const creatorPrevBtn = document.getElementById('creatorPrevBtn');
+if (creatorPrevBtn) {
+  creatorPrevBtn.onclick = () => {
+    const c = state.creator;
+    if (c && !c.loading && c.page > 1) loadCreatorPage(c.page - 1);
+  };
+}
+const creatorNextBtn = document.getElementById('creatorNextBtn');
+if (creatorNextBtn) {
+  creatorNextBtn.onclick = () => {
+    const c = state.creator;
+    if (c && !c.loading) loadCreatorPage(c.page + 1);
+  };
+}
+
 window.__onBack = function () {
   const settings = document.getElementById('settings');
   if (settings && !settings.classList.contains('hidden')) {
     closeSettings();
+    return true;
+  }
+  const creator = document.getElementById('creator');
+  if (creator && !creator.classList.contains('hidden')) {
+    closeCreator();
     return true;
   }
   const modal = document.getElementById('detail');

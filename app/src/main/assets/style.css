@@ -614,3 +614,81 @@ body {
   background: transparent;
   color: #b4bccd;
 }
+/* ---- 上传者 + 上传者作品页 ---- */
+.detail-uploader {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 9px;
+  min-width: 0;
+}
+.uploader-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #1c2029;
+  flex: none;
+}
+.uploader-label {
+  font-size: 12.5px;
+  color: #8b93a7;
+  flex: none;
+}
+.uploader-name {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  color: #8ed0ff;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.uploader-name.static {
+  color: #c3cad8;
+  font-weight: 500;
+}
+#creator.modal { z-index: 60; }
+.creator-body { min-height: 55vh; }
+.creator-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 56px 12px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.creator-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #1c2029;
+  flex: none;
+}
+.creator-header-text { min-width: 0; flex: 1; }
+.creator-name {
+  font-size: 16px;
+  font-weight: 700;
+  color: #f3f5fa;
+  word-break: break-word;
+  line-height: 1.35;
+}
+.creator-sub {
+  font-size: 12px;
+  color: #8b93a7;
+  margin-top: 3px;
+}
+.creator-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  padding: 10px 10px 4px;
+}
+.creator-pager { padding: 10px 0 24px; }
+.creator-grid .card.creator-current { border-color: rgba(102,192,244,.45); }
+.uploader-name:disabled { opacity: 1; }

@@ -15,8 +15,19 @@ public final class WorkshopParser {
             Pattern.DOTALL);
     /** 作者：<a href=".../profiles/<id>/myworkshopfiles/?appid=431960" ...>By 名字</a> */
     private static final Pattern AUTHOR = Pattern.compile(
-            "myworkshopfiles/\\?appid=431960\"[^>]*>\\s*(?:By\\s+)?([^<]{1,160})<");
+            "profiles/(\\d+)/myworkshopfiles/\\?appid=431960\"[^>]*>\\s*(?:By\\s+)?([^<]{1,160})<");
     private static final Pattern TOTAL = Pattern.compile("\"total\"\\s*:\\s*(\\d+)");
+    /* ---- 个人工坊页（/profiles/<id>/myworkshopfiles）：卡片结构与浏览页不同 ---- */
+    /* 匹配整个起始标签：兼容 class="workshopItem ..." 以及 data-publishedfileid 写在 class 之前的结构 */
+    private static final Pattern USER_ITEM_START = Pattern.compile(
+            "<div[^>]*class=\"workshopItem(?:\\s[^\"]*)?\"[^>]*>");
+    private static final Pattern USER_ITEM_ID = Pattern.compile("data-publishedfileid=\"(\\d+)\"");
+    private static final Pattern USER_ITEM_IMG_TAG = Pattern.compile("<img[^>]*>");
+    private static final Pattern USER_ITEM_TITLE = Pattern.compile(
+            "class=\"workshopItemTitle[^\"]*\"[^>]*>([^<]*)<");
+    private static final Pattern USER_TOTAL = Pattern.compile(
+            "Showing\\s+\\d+\\s*-\\s*\\d+\\s+of\\s+([\\d,]+)\\s+entries");
+    private static final Pattern SRC_ATTR = Pattern.compile("src=\"([^\"]+)\"");
     private static final String DETAILS_URL =
             "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
 
@@ -38,13 +49,19 @@ public final class WorkshopParser {
             int nextStart = (i + 1 < spans.size()) ? spans.get(i + 1)[0] : html.length();
             String segment = html.substring(end, nextStart);
             Matcher am = AUTHOR.matcher(segment);
-            String author = am.find() ? am.group(1).trim() : "";
+            String creator = "";
+            String author = "";
+            if (am.find()) {
+                creator = am.group(1);
+                author = am.group(2).trim();
+            }
 
             JSONObject o = new JSONObject();
             o.put("id", raw.get(i)[0]);
             o.put("img", raw.get(i)[1]);
             o.put("title", unescapeHtml(raw.get(i)[2]));
             o.put("author", unescapeHtml(author));
+            o.put("creator", creator);
             items.put(o);
         }
 
@@ -113,6 +130,63 @@ public final class WorkshopParser {
                 .replace("\\\"", "\"");
         Matcher m = TOTAL.matcher(seg);
         return m.find() ? Long.parseLong(m.group(1)) : 0;
+    }
+
+    /**
+     * 解析上传者的个人工坊页（/profiles/<id>/myworkshopfiles?appid=431960）。
+     * 未登录 / Steam 客户端接口不可用时的降级数据源。
+     */
+    public static String parseUserFiles(String html) throws Exception {
+        JSONArray items = new JSONArray();
+        if (html != null && !html.isEmpty()) {
+            Matcher start = USER_ITEM_START.matcher(html);
+            List<Integer> starts = new ArrayList<>();
+            while (start.find()) {
+                starts.add(start.start());
+            }
+            for (int i = 0; i < starts.size(); i++) {
+                int begin = starts.get(i);
+                int end = (i + 1 < starts.size()) ? starts.get(i + 1) : html.length();
+                String seg = html.substring(begin, Math.min(end, begin + 8000));
+                Matcher idm = USER_ITEM_ID.matcher(seg);
+                if (!idm.find()) continue;
+                Matcher tm = USER_ITEM_TITLE.matcher(seg);
+                if (!tm.find()) continue;
+                String img = "";
+                Matcher im = USER_ITEM_IMG_TAG.matcher(seg);
+                while (im.find()) {
+                    String tag = im.group();
+                    if (tag.contains("workshopItemPreviewImage")) {
+                        Matcher sm = SRC_ATTR.matcher(tag);
+                        if (sm.find()) {
+                            img = sm.group(1);
+                            break;
+                        }
+                    }
+                }
+                JSONObject o = new JSONObject();
+                o.put("id", idm.group(1));
+                o.put("img", img);
+                o.put("title", unescapeHtml(tm.group(1).trim()));
+                o.put("author", "");
+                items.put(o);
+            }
+        }
+        long total = 0;
+        if (html != null) {
+            Matcher m = USER_TOTAL.matcher(html);
+            if (m.find()) {
+                try {
+                    total = Long.parseLong(m.group(1).replace(",", ""));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        JSONObject out = new JSONObject();
+        out.put("ok", true);
+        out.put("items", items);
+        out.put("total", total);
+        return out.toString();
     }
 
     public static String fetchDetails(String idsCsv) throws Exception {

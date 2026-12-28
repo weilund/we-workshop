@@ -36,10 +36,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import `in`.dragonbra.javasteam.enums.EPublishedFileQueryType
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesPublishedfileSteamclient
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesPublishedfileSteamclient.CPublishedFile_GetUserFiles_Request
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesPublishedfileSteamclient.CPublishedFile_QueryFiles_Request
 import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesPublishedfileSteamclient.CPublishedFile_QueryFiles_Response
+import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesPlayerSteamclient.CPlayer_GetPlayerLinkDetails_Request
 import `in`.dragonbra.javasteam.steam.handlers.steamunifiedmessages.SteamUnifiedMessages
 import `in`.dragonbra.javasteam.steam.handlers.steamunifiedmessages.callback.ServiceMethodResponse
+import `in`.dragonbra.javasteam.rpc.service.Player
 import `in`.dragonbra.javasteam.rpc.service.PublishedFile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -648,47 +652,148 @@ object SteamService {
             val d = details[di]
             di++
             if (d.result != EResult.OK.code()) continue
-            val previewUrl: String = d.previewUrl
-            val imageUrl: String = d.imageUrl
-            val img: String = if (previewUrl.length > 0) previewUrl else imageUrl
-            val shortDesc: String = d.shortDescription
-            val fullDesc: String = d.fileDescription
-            val desc: String = if (shortDesc.length > 0) shortDesc else fullDesc
-
-            // 字段名与网页详情接口（GetPublishedFileDetails）保持一致，前端可通用渲染
-            val o = JSONObject()
-            o.put("id", d.publishedfileid.toString())
-            o.put("img", img)
-            o.put("preview_url", img)
-            o.put("title", d.title)
-            o.put("author", "")
-            o.put("creator", d.creator.toString())
-            o.put("description", desc)
-            o.put("subscriptions", d.subscriptions)
-            o.put("favorited", d.favorited)
-            o.put("views", d.views)
-            o.put("time_created", d.timeCreated)
-            o.put("time_updated", d.timeUpdated)
-            o.put("file_size", d.fileSize)
-            o.put("hcontent_file", d.hcontentFile.toString())
-            val tags = JSONArray()
-            val tagList = d.tagsList
-            var ti = 0
-            while (ti < tagList.size) {
-                val tagName: String = tagList[ti].tag
-                val tagObj = JSONObject()
-                tagObj.put("name", tagName)
-                tagObj.put("display", tagName)
-                tags.put(tagObj)
-                ti++
-            }
-            o.put("tags", tags)
-            items.put(o)
+            items.put(detailToJson(d))
         }
         val out = JSONObject()
         out.put("ok", true)
         out.put("items", items)
         out.put("total", body.total)
+        return out.toString()
+    }
+
+    /** PublishedFileDetails → 前端通用条目 JSON（字段名与 GetPublishedFileDetails 保持一致）。 */
+    private fun detailToJson(d: SteammessagesPublishedfileSteamclient.PublishedFileDetails): JSONObject {
+        val previewUrl: String = d.previewUrl
+        val imageUrl: String = d.imageUrl
+        val img: String = if (previewUrl.length > 0) previewUrl else imageUrl
+        val shortDesc: String = d.shortDescription
+        val fullDesc: String = d.fileDescription
+        val desc: String = if (shortDesc.length > 0) shortDesc else fullDesc
+        val o = JSONObject()
+        o.put("id", d.publishedfileid.toString())
+        o.put("img", img)
+        o.put("preview_url", img)
+        o.put("title", d.title)
+        o.put("author", "")
+        o.put("creator", d.creator.toString())
+        o.put("description", desc)
+        o.put("subscriptions", d.subscriptions)
+        o.put("favorited", d.favorited)
+        o.put("views", d.views)
+        o.put("time_created", d.timeCreated)
+        o.put("time_updated", d.timeUpdated)
+        o.put("file_size", d.fileSize)
+        o.put("hcontent_file", d.hcontentFile.toString())
+        val tags = JSONArray()
+        val tagList = d.tagsList
+        var ti = 0
+        while (ti < tagList.size) {
+            val tagName: String = tagList[ti].tag
+            val tagObj = JSONObject()
+            tagObj.put("name", tagName)
+            tagObj.put("display", tagName)
+            tags.put(tagObj)
+            ti++
+        }
+        o.put("tags", tags)
+        return o
+    }
+
+    /**
+     * 查询某个上传者在 Wallpaper Engine（431960）下的作品列表。
+     * 走 Steam 客户端统一消息 PublishedFileService.GetUserFiles：
+     * 与登录态 QueryFiles 同源，不依赖容易被墙的 steamcommunity.com。
+     *
+     * @param sort 排序方式，如 lastupdated / creationorder / alpha
+     */
+    @JvmStatic
+    fun getUserFiles(steamId: Long, page: Int, numPerPage: Int, sort: String): String {
+        val c = client ?: throw IllegalStateException("Steam 尚未连接")
+        if (!isLoggedIn) throw IllegalStateException("请先在设置中登录 Steam")
+        if (!c.isConnected) throw IllegalStateException("Steam 连接已断开，请稍后重试")
+        val req = CPublishedFile_GetUserFiles_Request.newBuilder()
+            .setSteamid(steamId)
+            .setAppid(431960)
+            .setPage(page.coerceAtLeast(1))
+            .setNumperpage(numPerPage.coerceIn(1, 50))
+            // type=myfiles 表示「该用户上传的文件」，配合 appid 过滤到 Wallpaper Engine
+            .setType("myfiles")
+            .setSortmethod(if (sort.isBlank()) "lastupdated" else sort)
+            .setReturnTags(true)
+            .setReturnPreviews(true)
+            .setReturnShortDescription(true)
+            .setReturnVoteData(true)
+            .setReturnMetadata(true)
+            .build()
+        val unified = c.getHandler(SteamUnifiedMessages::class.java)
+            ?: throw IllegalStateException("Steam 客户端不支持统一消息")
+        val service = unified.createService(PublishedFile::class.java)
+        val job = service.getUserFiles(req)
+        job.timeout = 25_000L
+        val resp = job.toFuture().get(28, TimeUnit.SECONDS)
+        if (resp.result != EResult.OK) {
+            throw IllegalStateException("获取上传者作品失败：${resp.result}")
+        }
+        val body = resp.body.build()
+        val items = JSONArray()
+        val details = body.publishedfiledetailsList
+        var di = 0
+        while (di < details.size) {
+            val d = details[di]
+            di++
+            // GetUserFiles 的 PublishedFileDetails 不保证填 result，这里不过滤
+            items.put(detailToJson(d))
+        }
+        val out = JSONObject()
+        out.put("ok", true)
+        out.put("items", items)
+        out.put("total", body.total)
+        return out.toString()
+    }
+
+    /**
+     * 批量查询 Steam 用户公开资料（昵称 / 头像 / 主页）。
+     * 走 Steam 客户端统一消息 Player.GetPlayerLinkDetails。
+     */
+    @JvmStatic
+    fun getPlayerSummaries(steamIds: LongArray): String {
+        val c = client ?: throw IllegalStateException("Steam 尚未连接")
+        if (!isLoggedIn) throw IllegalStateException("请先在设置中登录 Steam")
+        if (!c.isConnected) throw IllegalStateException("Steam 连接已断开，请稍后重试")
+        val reqBuilder = CPlayer_GetPlayerLinkDetails_Request.newBuilder()
+        for (id in steamIds) {
+            if (id > 0) reqBuilder.addSteamids(id)
+        }
+        val unified = c.getHandler(SteamUnifiedMessages::class.java)
+            ?: throw IllegalStateException("Steam 客户端不支持统一消息")
+        val service = unified.createService(Player::class.java)
+        val job = service.getPlayerLinkDetails(reqBuilder.build())
+        job.timeout = 15_000L
+        val resp = job.toFuture().get(18, TimeUnit.SECONDS)
+        if (resp.result != EResult.OK) {
+            throw IllegalStateException("获取用户资料失败：${resp.result}")
+        }
+        val users = JSONObject()
+        for (acc in resp.body.build().accountsList) {
+            val pub = acc.publicData
+            val sid = pub.steamid.toString()
+            if (pub.steamid == 0L) continue
+            val o = JSONObject()
+            o.put("steamId", sid)
+            o.put("name", pub.personaName)
+            val digest = pub.shaDigestAvatar
+            if (digest.size() > 0) {
+                val hex = digest.toByteArray().joinToString("") { String.format("%02x", it) }
+                o.put("avatar", "https://avatars.steamstatic.com/" + hex + "_medium.jpg")
+            } else {
+                o.put("avatar", "")
+            }
+            o.put("profileUrl", pub.profileUrl)
+            users.put(sid, o)
+        }
+        val out = JSONObject()
+        out.put("ok", true)
+        out.put("users", users)
         return out.toString()
     }
 
