@@ -275,7 +275,13 @@ function handleFilterScroll() {
   const y = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
   const delta = y - lastFilterScrollY;
   lastFilterScrollY = y;
-  if (filtersCollapsed || delta <= 0) return;
+  if (filtersCollapsed) return;
+  // 回顶或滚回到展开基准点之上：清除旧的展开基准，
+  // 否则在 1000px 展开后回顶再下滑会被旧基准挡住，无法正常收起
+  if (y < FILTER_COLLAPSE_MIN_SCROLL || (delta < 0 && y <= filterExpandBaseY)) {
+    filterExpandBaseY = 0;
+  }
+  if (delta <= 0) return;
   const threshold = Math.max(FILTER_COLLAPSE_MIN_SCROLL, filterExpandBaseY + FILTER_EXPAND_COLLAPSE_DELTA);
   if (y > threshold) setFiltersCollapsed(true);
 }
